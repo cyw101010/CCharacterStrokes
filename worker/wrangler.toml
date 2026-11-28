@@ -1,0 +1,11 @@
+name = "cchar-license"
+main = "src/index.js"
+compatibility_date = "2026-11-01"
+
+[observability]
+enabled = true
+
+[[d1_databases]]
+binding = "DB"
+database_name = "cchar-license"
+database_id = "3f125645-ea96-4617-8b3d-ce7345f68894"

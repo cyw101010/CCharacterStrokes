@@ -1126,12 +1126,14 @@
       });
     }
 
-    // ===== 免费额度与激活码（纯前端试水版）=====
+    // ===== 免费额度与激活码（服务端校验版）=====
     const FREE_DAILY_CHARS = 5;
     const QUOTA_KEY = 'ccs_quota';
-    const LICENSE_KEY = 'ccs_license';
-    const LICENSE_SALT = 'cchar-strokes-2026';
-    const CODE_ALPHABET = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
+    const PRO_CACHE_KEY = 'ccs_pro';
+    const DEVICE_KEY = 'ccs_device';
+    // 卡密校验服务（Cloudflare Worker + D1）
+    // 卡密校验接口与页面同域，由 Pages Functions + D1 提供
+    const LICENSE_API = '';
 
     const quotaBar = document.getElementById('quotaBar');
     const quotaText = document.getElementById('quotaText');
@@ -1139,6 +1141,7 @@
     const licenseModal = document.getElementById('licenseModal');
     const licenseInput = document.getElementById('licenseInput');
     const licenseTip = document.getElementById('licenseTip');
+    const licenseSubmit = document.getElementById('licenseSubmit');
 
     function todayStr() {
       const d = new Date();
@@ -1162,41 +1165,59 @@
       } catch (e) {}
     }
 
-    // 校验位：由前 8 位加盐哈希得出，避免用户随意试出有效码
-    function licenseChecksum(data) {
-      let h = 2166136261;
-      const s = data + LICENSE_SALT;
-      for (let i = 0; i < s.length; i++) {
-        h ^= s.charCodeAt(i);
-        h = Math.imul(h, 16777619) >>> 0;
-      }
-      let out = '';
-      for (let i = 0; i < 4; i++) {
-        out += CODE_ALPHABET[h % 32];
-        h = Math.floor(h / 32);
-      }
-      return out;
-    }
-
+    // 校验位由服务端比对，前端只做格式预检，避免无意义请求
     function normalizeLicense(raw) {
       let code = (raw || '').toUpperCase().replace(/[^0-9A-Z]/g, '');
       if (code.startsWith('CCS')) code = code.slice(3);
       return code;
     }
 
-    function isValidLicense(raw) {
+    function looksLikeLicense(raw) {
       const code = normalizeLicense(raw);
-      // 数据段 8 位（CCS-XXXXXXXX-XXXX）或 9 位（CCS-VIP000001-XXXX）
-      if (code.length < 12 || code.length > 13) return false;
-      const data = code.slice(0, -4);
-      return licenseChecksum(data) === code.slice(-4);
+      return code.length >= 12 && code.length <= 13;
     }
 
+    function getDeviceId() {
+      let id = '';
+      try {
+        id = localStorage.getItem(DEVICE_KEY) || '';
+      } catch (e) {}
+      if (/^[A-Za-z0-9_-]{8,64}$/.test(id)) return id;
+      id = window.crypto && crypto.randomUUID
+        ? crypto.randomUUID()
+        : `dev-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`;
+      try {
+        localStorage.setItem(DEVICE_KEY, id);
+      } catch (e) {}
+      return id;
+    }
+
+    // 只有服务端确认成功才写缓存；断网时沿用缓存保证页面可用
     function isPro() {
       try {
-        return isValidLicense(localStorage.getItem(LICENSE_KEY) || '');
+        return localStorage.getItem(PRO_CACHE_KEY) === '1';
       } catch (e) {
         return false;
+      }
+    }
+
+    function setPro(value) {
+      try {
+        if (value) localStorage.setItem(PRO_CACHE_KEY, '1');
+        else localStorage.removeItem(PRO_CACHE_KEY);
+      } catch (e) {}
+      updateQuotaUI();
+    }
+
+    // 启动时向服务端确认解锁状态，本地缓存被手工改写也会被纠正
+    async function syncEntitlement() {
+      try {
+        const res = await fetch(`${LICENSE_API}/api/entitlement?device=${encodeURIComponent(getDeviceId())}`);
+        if (!res.ok) return;
+        const data = await res.json();
+        setPro(!!data.pro);
+      } catch (e) {
+        // 请求失败时保留本地缓存，不打断正常练习
       }
     }
 
@@ -1249,17 +1270,43 @@
       if (e.target === licenseModal) closeLicenseModal();
     });
     document.getElementById('licenseCancel').addEventListener('click', closeLicenseModal);
-    document.getElementById('licenseSubmit').addEventListener('click', () => {
-      const code = licenseInput.value.trim();
-      if (!isValidLicense(code)) {
-        licenseTip.textContent = '激活码无效，请检查后重试';
+
+    async function submitLicense() {
+      const raw = licenseInput.value.trim();
+      if (!looksLikeLicense(raw)) {
+        licenseTip.textContent = '激活码格式不正确，请检查后重试';
         return;
       }
+
+      licenseSubmit.disabled = true;
+      licenseSubmit.textContent = '校验中...';
+      licenseTip.textContent = '';
+
       try {
-        localStorage.setItem(LICENSE_KEY, normalizeLicense(code));
-      } catch (e) {}
-      closeLicenseModal();
-      updateQuotaUI();
+        const res = await fetch(`${LICENSE_API}/api/activate`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ code: raw, device: getDeviceId() })
+        });
+        const data = await res.json().catch(() => ({}));
+
+        if (res.ok && data.pro) {
+          setPro(true);
+          closeLicenseModal();
+          return;
+        }
+        licenseTip.textContent = data.message || '激活失败，请稍后重试';
+      } catch (e) {
+        licenseTip.textContent = '网络异常，请检查网络后重试';
+      } finally {
+        licenseSubmit.disabled = false;
+        licenseSubmit.textContent = '立即解锁';
+      }
+    }
+
+    licenseSubmit.addEventListener('click', submitLicense);
+    licenseInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') submitLicense();
     });
 
     async function loadCharacter(char, options = {}) {
@@ -2208,6 +2255,8 @@
     // 首屏默认字不计入免费额度，让用户先完整体验一次
     updateQuotaUI();
     loadCharacter('永', { free: true });
+    // 后台向服务端确认解锁状态，失败时保持本地缓存
+    syncEntitlement();
 
     // 非安全上下文下提前告知，避免用户每次点麦克风才看到报错
     if (SpeechRecognitionClass && !window.isSecureContext) {

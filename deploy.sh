@@ -25,7 +25,10 @@ fi
 
 mkdir -p "$DEPLOY_DIR"
 cp "$PROJECT_DIR/index.html" "$DEPLOY_DIR/index.html"
-echo "已同步 index.html → $DEPLOY_DIR/index.html"
+# Pages Functions 提供 /api/* 卡密校验接口
+rm -rf "$DEPLOY_DIR/functions"
+cp -R "$PROJECT_DIR/functions" "$DEPLOY_DIR/functions"
+echo "已同步 index.html 与 functions → $DEPLOY_DIR"
 
 # 必须在可写目录下执行，否则 wrangler 会尝试创建 /.wrangler/tmp
 cd "$DEPLOY_DIR"
