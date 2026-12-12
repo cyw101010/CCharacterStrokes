@@ -296,6 +296,25 @@
       font-variant-numeric: tabular-nums;
     }
 
+    .sound-btn {
+      flex-shrink: 0;
+      padding: 5px 10px;
+      font-size: 12px;
+      font-weight: 600;
+      font-family: inherit;
+      color: var(--accent);
+      background: var(--bg-primary);
+      border: 1px solid var(--grid-border);
+      border-radius: 999px;
+      cursor: pointer;
+      transition: opacity 0.2s, color 0.2s;
+    }
+
+    .sound-btn.off {
+      opacity: 0.55;
+      color: #8D6E63;
+    }
+
     .strokes-grid {
       display: grid;
       grid-template-columns: repeat(5, 1fr);
@@ -677,6 +696,7 @@
         <span class="duration-label">演示时长</span>
         <input type="range" id="durationRange" min="1" max="8" step="0.1" value="5" aria-label="笔画演示时长（秒）">
         <span class="duration-value" id="durationValue">5.0s</span>
+        <button class="sound-btn" id="soundBtn" aria-pressed="true" title="笔画读音开关">🔊 读音</button>
       </div>
       <div class="strokes-grid" id="strokesGrid"></div>
       <div class="strokes-controls">
@@ -736,6 +756,7 @@
     const voiceCandidates = document.getElementById('voiceCandidates');
     const durationRange = document.getElementById('durationRange');
     const durationValue = document.getElementById('durationValue');
+    const soundBtn = document.getElementById('soundBtn');
 
     // 演示时长设置：整体时长（秒），钳制在 1～8 秒
     const DURATION_MIN = 1;
@@ -1010,6 +1031,15 @@
 
       currentCell.classList.add('visible', 'active');
 
+      // 每个笔画开始时同步播报其名称
+      const strokeNames = getStrokeNames(currentChar);
+      if (strokeNames && strokeNames[index]) {
+        speakStrokeName(strokeNames[index], timing.strokeMs);
+      } else if (soundOn && !cncharLib) {
+        // 首次播放时名称库还没加载好，本次先静音，加载完成后重播即可
+        ensureStrokeLib();
+      }
+
       if (currentPath) {
         // 用 mask 沿笔画轨迹逐步揭示填充形状
         const maskPathEl = currentPath._maskPathEl;
@@ -1072,6 +1102,9 @@
       playBtn.disabled = true;
       playBtn.textContent = '⏸ 演示中...';
 
+      stopSpeech();
+      if (soundOn) ensureStrokeLib();
+
       const cells = strokesGrid.querySelectorAll('.stroke-cell');
 
       cells.forEach(c => {
@@ -1102,6 +1135,7 @@
 
     function resetAnimation() {
       clearAll();
+      stopSpeech();
       isPlaying = false;
       playBtn.textContent = '▶ 重播';
       playBtn.disabled = false;
@@ -1124,6 +1158,95 @@
           }
         }
       });
+    }
+
+    // ===== 笔画读音（随动画同步播报）=====
+    const SOUND_KEY = 'ccs_sound';
+    let soundOn = true;
+    try { soundOn = localStorage.getItem(SOUND_KEY) !== 'off'; } catch (e) {}
+    let zhVoice = null;
+
+    function refreshChineseVoice() {
+      if (!('speechSynthesis' in window)) return;
+      const voices = speechSynthesis.getVoices() || [];
+      zhVoice = voices.find(v => /^zh[-_]CN/i.test(v.lang))
+        || voices.find(v => /^zh/i.test(v.lang))
+        || null;
+    }
+
+    function stopSpeech() {
+      if (!('speechSynthesis' in window)) return;
+      try { speechSynthesis.cancel(); } catch (e) {}
+    }
+
+    function speakStrokeName(name, strokeMs) {
+      if (!soundOn || !name || !('speechSynthesis' in window)) return;
+      // 动画过快时读音会互相打断，反而听不清
+      if (strokeMs < 220) return;
+      try {
+        speechSynthesis.cancel();
+        const utterance = new SpeechSynthesisUtterance(name);
+        utterance.lang = 'zh-CN';
+        if (zhVoice) utterance.voice = zhVoice;
+        utterance.rate = 1.4;
+        utterance.pitch = 1.05;
+        utterance.volume = 1;
+        speechSynthesis.speak(utterance);
+      } catch (e) {}
+    }
+
+    function updateSoundBtn() {
+      if (!soundBtn) return;
+      soundBtn.textContent = soundOn ? '🔊 读音' : '🔇 静音';
+      soundBtn.classList.toggle('off', !soundOn);
+      soundBtn.setAttribute('aria-pressed', soundOn ? 'true' : 'false');
+    }
+
+    // 笔画名称采用 cnchar + cnchar-order 的权威数据（首次需要时懒加载）
+    const CNC_SCRIPT = 'https://fastly.jsdelivr.net/npm/cnchar@3.2.6/cnchar.min.js';
+    const CNC_ORDER_SCRIPT = 'https://fastly.jsdelivr.net/npm/cnchar-order@3.2.6/cnchar.order.min.js';
+    let cncharLib = null;
+    let cncharLoading = null;
+    const strokeNameCache = {};
+
+    function loadScriptOnce(src) {
+      return new Promise((resolve, reject) => {
+        const script = document.createElement('script');
+        script.src = src;
+        script.async = true;
+        script.onload = resolve;
+        script.onerror = () => reject(new Error('加载失败'));
+        document.head.appendChild(script);
+      });
+    }
+
+    function ensureStrokeLib() {
+      if (cncharLib) return Promise.resolve(cncharLib);
+      if (!cncharLoading) {
+        cncharLoading = loadScriptOnce(CNC_SCRIPT)
+          .then(() => loadScriptOnce(CNC_ORDER_SCRIPT))
+          .then(() => {
+            cncharLib = window.cnchar || null;
+            return cncharLib;
+          })
+          .catch(() => null);
+      }
+      return cncharLoading;
+    }
+
+    function getStrokeNames(char) {
+      if (!cncharLib || !char) return null;
+      if (strokeNameCache[char]) return strokeNameCache[char];
+      try {
+        const result = cncharLib.stroke(char, 'order', 'name');
+        const names = Array.isArray(result) && Array.isArray(result[0]) ? result[0] : result;
+        if (!Array.isArray(names) || !names.length) return null;
+        // 部分笔画有异体名称（如「横撇|横钩」），读音取第一个
+        strokeNameCache[char] = names.map(n => String(n).split('|')[0]);
+        return strokeNameCache[char];
+      } catch (e) {
+        return null;
+      }
     }
 
     // ===== 免费额度与激活码（服务端校验版）=====
@@ -2303,6 +2426,19 @@
     });
 
     // 首屏默认字不计入免费额度，让用户先完整体验一次
+    refreshChineseVoice();
+    if ('speechSynthesis' in window) {
+      speechSynthesis.addEventListener('voiceschanged', refreshChineseVoice);
+    }
+    updateSoundBtn();
+    soundBtn.addEventListener('click', () => {
+      soundOn = !soundOn;
+      try { localStorage.setItem(SOUND_KEY, soundOn ? 'on' : 'off'); } catch (e) {}
+      if (!soundOn) stopSpeech();
+      else ensureStrokeLib();
+      updateSoundBtn();
+    });
+
     updateQuotaUI();
     loadCharacter('永', { free: true });
     // 后台向服务端确认解锁状态，失败时保持本地缓存
