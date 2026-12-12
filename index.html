@@ -811,12 +811,15 @@
     let playTotalMs = 0;
     let animationTimeouts = [];
     let animationFrames = [];
+    let playRunId = 0;
 
     function clearAll() {
       animationTimeouts.forEach(t => clearTimeout(t));
       animationTimeouts = [];
       animationFrames.forEach(f => cancelAnimationFrame(f));
       animationFrames = [];
+      // 让上一轮还在等待读音的动画链路失效，避免重播时并发推进
+      playRunId++;
     }
 
     function showError(msg) {
@@ -1019,6 +1022,7 @@
     function animateStroke(index, onComplete) {
       const cells = strokesGrid.querySelectorAll('.stroke-cell');
       const timing = getStrokeTiming(cells.length, playTotalMs || targetTotalMs);
+      const runId = playRunId;
 
       if (index >= cells.length) {
         isPlaying = false;
@@ -1036,12 +1040,36 @@
       currentCell.classList.add('visible', 'active');
 
       // 每个笔画开始时同步播报其名称
+      let speechDone = null;
       const strokeNames = getStrokeNames(currentChar);
       if (strokeNames && strokeNames[index]) {
-        speakStrokeName(strokeNames[index], timing.strokeMs);
+        speechDone = speakStrokeName(strokeNames[index], timing.strokeMs);
       } else if (soundOn && !cncharLib) {
         // 首次播放时名称库还没加载好，本次先静音，加载完成后重播即可
         ensureStrokeLib();
+      }
+
+      // 下一笔必须同时满足「这一笔画完」和「这一笔读音读完」
+      let drawnDone = false;
+      let speechFinished = !speechDone;
+      let advanced = false;
+
+      const tryAdvance = () => {
+        if (advanced || !drawnDone || !speechFinished) return;
+        advanced = true;
+        if (!isPlaying || runId !== playRunId) return;
+        const nextTimeout = setTimeout(() => {
+          animateStroke(index + 1, onComplete);
+        }, timing.gapMs);
+        animationTimeouts.push(nextTimeout);
+      };
+
+      // speakStrokeName 内部自带兜底，读音 Promise 一定会结束
+      if (speechDone) {
+        speechDone.then(() => {
+          speechFinished = true;
+          tryAdvance();
+        });
       }
 
       if (currentPath) {
@@ -1084,17 +1112,16 @@
           currentCell.classList.remove('active');
           currentCell.classList.add('done');
 
-          const nextTimeout = setTimeout(() => {
-            animateStroke(index + 1, onComplete);
-          }, timing.gapMs);
-          animationTimeouts.push(nextTimeout);
+          drawnDone = true;
+          tryAdvance();
         }, DURATION + timing.settleMs);
         animationTimeouts.push(timeout);
       } else {
         const timeout = setTimeout(() => {
           currentCell.classList.remove('active');
           currentCell.classList.add('done');
-          animateStroke(index + 1, onComplete);
+          drawnDone = true;
+          tryAdvance();
         }, timing.strokeMs + timing.settleMs);
         animationTimeouts.push(timeout);
       }
@@ -1107,6 +1134,7 @@
       playBtn.textContent = '⏸ 演示中...';
 
       stopSpeech();
+      resetSpeechGate();
       if (soundOn) ensureStrokeLib();
 
       const cells = strokesGrid.querySelectorAll('.stroke-cell');
@@ -1180,6 +1208,18 @@
     let soundOn = true;
     try { soundOn = localStorage.getItem(SOUND_KEY) !== 'off'; } catch (e) {}
     let zhVoice = null;
+    // 保引用：utterance 若被 GC 回收，Chrome / iOS 上读音会在中途被截断
+    let activeUtterances = [];
+    // 每次停止/重播递增，用于忽略上一轮遗留的语音事件
+    let speechRunId = 0;
+    // 连续没有正常读完的次数；语音被环境拦截时降级为「只播报、不卡动画」
+    let speechStallStreak = 0;
+    let speechGateWeak = false;
+
+    function resetSpeechGate() {
+      speechStallStreak = 0;
+      speechGateWeak = false;
+    }
 
     function refreshChineseVoice() {
       if (!('speechSynthesis' in window)) return;
@@ -1190,24 +1230,78 @@
     }
 
     function stopSpeech() {
+      speechRunId++;
+      activeUtterances = [];
       if (!('speechSynthesis' in window)) return;
+      // 没有在播时报错式 cancel 会让紧接着的 speak 在部分浏览器里被丢弃
+      if (!speechSynthesis.speaking && !speechSynthesis.pending) return;
       try { speechSynthesis.cancel(); } catch (e) {}
     }
 
+    // 返回「这一笔读音真正读完」才 resolve 的 Promise；不读或不需要等时返回 null
     function speakStrokeName(name, strokeMs) {
-      if (!soundOn || !name || !('speechSynthesis' in window)) return;
+      if (!soundOn || !name || !('speechSynthesis' in window)) return null;
       // 动画过快时读音会互相打断，反而听不清
-      if (strokeMs < 220) return;
+      if (strokeMs < 220) return null;
+
+      let utterance;
       try {
-        speechSynthesis.cancel();
-        const utterance = new SpeechSynthesisUtterance(name);
+        utterance = new SpeechSynthesisUtterance(name);
         utterance.lang = 'zh-CN';
         if (zhVoice) utterance.voice = zhVoice;
         utterance.rate = 1.4;
         utterance.pitch = 1.05;
         utterance.volume = 1;
+      } catch (e) {
+        return null;
+      }
+      activeUtterances.push(utterance);
+      if (activeUtterances.length > 8) activeUtterances.shift();
+
+      const release = () => {
+        const i = activeUtterances.indexOf(utterance);
+        if (i >= 0) activeUtterances.splice(i, 1);
+      };
+
+      const runId = speechRunId;
+
+      try {
         speechSynthesis.speak(utterance);
-      } catch (e) {}
+      } catch (e) {
+        release();
+        return null;
+      }
+
+      // 环境已知不可用：照常播报，但不阻塞动画
+      if (speechGateWeak) {
+        utterance.onend = release;
+        utterance.onerror = release;
+        return null;
+      }
+
+      return new Promise(resolve => {
+        let settled = false;
+        let guard = 0;
+        const finish = (naturally) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(guard);
+          release();
+          // 上一轮的语音事件（被 stop 打断）不计入降级判断
+          if (runId === speechRunId) {
+            if (naturally) {
+              speechStallStreak = 0;
+            } else if (++speechStallStreak >= 2) {
+              speechGateWeak = true;
+            }
+          }
+          resolve();
+        };
+        utterance.onend = () => finish(true);
+        utterance.onerror = () => finish(false);
+        // 兜底：个别浏览器不触发 onend，避免整段演示卡死
+        guard = setTimeout(() => finish(false), 6000);
+      });
     }
 
     function updateSoundBtn() {
