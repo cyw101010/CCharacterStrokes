@@ -785,6 +785,7 @@
       const seconds = targetTotalMs / 1000;
       durationRange.value = String(seconds);
       durationValue.textContent = `${seconds.toFixed(1)}s`;
+      durationValue.title = '';
     }
 
     // 未手动设置时，默认值跟随当前字的现有动画时长（并收敛到 1～8 秒）
@@ -795,8 +796,8 @@
     }
 
     // 把「整体时长」平均分摊到每一笔，保持原有 800:50:150 的节奏比例
-    function getStrokeTiming(totalStrokes) {
-      const slot = targetTotalMs / Math.max(totalStrokes, 1);
+    function getStrokeTiming(totalStrokes, totalMs = targetTotalMs) {
+      const slot = totalMs / Math.max(totalStrokes, 1);
       return {
         strokeMs: Math.max(30, slot * (BASE_STROKE_MS / BASE_SLOT_MS)),
         settleMs: Math.max(0, slot * (BASE_SETTLE_MS / BASE_SLOT_MS)),
@@ -807,6 +808,7 @@
     let currentCharData = null;
     let currentChar = '';
     let isPlaying = false;
+    let playTotalMs = 0;
     let animationTimeouts = [];
     let animationFrames = [];
 
@@ -1016,12 +1018,14 @@
 
     function animateStroke(index, onComplete) {
       const cells = strokesGrid.querySelectorAll('.stroke-cell');
-      const timing = getStrokeTiming(cells.length);
+      const timing = getStrokeTiming(cells.length, playTotalMs || targetTotalMs);
 
       if (index >= cells.length) {
         isPlaying = false;
         playBtn.textContent = '▶ 重播';
         playBtn.disabled = false;
+        playTotalMs = 0;
+        syncDurationUI();
         if (onComplete) onComplete();
         return;
       }
@@ -1107,6 +1111,15 @@
 
       const cells = strokesGrid.querySelectorAll('.stroke-cell');
 
+      // 读音开启时，按名称长度自动延长，保证每笔读完
+      playTotalMs = speechAwareTotalMs(cells.length);
+      if (playTotalMs > targetTotalMs) {
+        durationValue.textContent = `${(playTotalMs / 1000).toFixed(1)}s*`;
+        durationValue.title = '已按笔画读音自动延长，静音时按设置时长演示';
+      } else {
+        durationValue.title = '';
+      }
+
       cells.forEach(c => {
         c.classList.remove('visible', 'active', 'done');
         const currentPath = c.querySelector('.current-stroke');
@@ -1137,6 +1150,8 @@
       clearAll();
       stopSpeech();
       isPlaying = false;
+      playTotalMs = 0;
+      syncDurationUI();
       playBtn.textContent = '▶ 重播';
       playBtn.disabled = false;
 
@@ -1247,6 +1262,22 @@
       } catch (e) {
         return null;
       }
+    }
+
+    // 开启读音时，按笔画名称长度估算所需时间，必要时自动延长整段演示
+    function speechAwareTotalMs(totalStrokes) {
+      if (!soundOn) return targetTotalMs;
+      const names = getStrokeNames(currentChar);
+      if (!names || !names.length) return targetTotalMs;
+      let maxNeed = 0;
+      for (let i = 0; i < totalStrokes; i++) {
+        const name = names[i] || '';
+        // 每个音节约 240ms，另留 140ms 间隔，单笔不少于 480ms
+        maxNeed = Math.max(maxNeed, Math.max(480, name.length * 240 + 140));
+      }
+      // 以最长的一笔为基准，保证每一笔都读得完
+      const need = maxNeed * totalStrokes + 200;
+      return Math.max(targetTotalMs, Math.min(need, 40000));
     }
 
     // ===== 免费额度与激活码（服务端校验版）=====
