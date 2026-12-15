@@ -286,11 +286,17 @@
       box-shadow: 0 2px 6px rgba(230, 81, 0, 0.35);
     }
 
+    /* 开启读音时演示时长由语音自动决定，滑块锁定 */
+    #durationRange:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+
     .duration-value {
       font-size: 13px;
       font-weight: 600;
       color: var(--accent);
-      min-width: 38px;
+      min-width: 46px;
       text-align: right;
       flex-shrink: 0;
       font-variant-numeric: tabular-nums;
@@ -781,7 +787,23 @@
       return totalStrokes * BASE_SLOT_MS;
     }
 
+    // 当前字的笔画数（用于推算读音所需时长）
+    function currentStrokeCount() {
+      return currentCharData && Array.isArray(currentCharData.strokes) ? currentCharData.strokes.length : 0;
+    }
+
+    // 演示时长显示：静音时用滑块设置；开启读音时按读音自动计时，滑块锁死在最大处
     function syncDurationUI() {
+      if (soundOn) {
+        const strokes = currentStrokeCount();
+        const autoMs = strokes ? speechAwareTotalMs(strokes) : targetTotalMs;
+        durationRange.value = String(DURATION_MAX);
+        durationRange.disabled = true;
+        durationValue.textContent = `${(autoMs / 1000).toFixed(1)}s*`;
+        durationValue.title = '开启笔画读音时按读音自动计时，关闭读音可手动调整演示时长';
+        return;
+      }
+      durationRange.disabled = false;
       const seconds = targetTotalMs / 1000;
       durationRange.value = String(seconds);
       durationValue.textContent = `${seconds.toFixed(1)}s`;
@@ -1141,12 +1163,7 @@
 
       // 读音开启时，按名称长度自动延长，保证每笔读完
       playTotalMs = speechAwareTotalMs(cells.length);
-      if (playTotalMs > targetTotalMs) {
-        durationValue.textContent = `${(playTotalMs / 1000).toFixed(1)}s*`;
-        durationValue.title = '已按笔画读音自动延长，静音时按设置时长演示';
-      } else {
-        durationValue.title = '';
-      }
+      syncDurationUI();
 
       cells.forEach(c => {
         c.classList.remove('visible', 'active', 'done');
@@ -1336,6 +1353,8 @@
           .then(() => loadScriptOnce(CNC_ORDER_SCRIPT))
           .then(() => {
             cncharLib = window.cnchar || null;
+            // 名称库就绪后，读音时长的自动显示才准确
+            if (!isPlaying) syncDurationUI();
             return cncharLib;
           })
           .catch(() => null);
@@ -1602,6 +1621,14 @@
     let voiceLastError = '';
     let voiceTimedOut = false;
     let voiceWatchdog = null;
+    // 静音自动收尾与自动重试
+    const VOICE_WAIT_MS = 6000;      // 刚开始说话前的等待
+    const VOICE_SILENCE_MS = 2000;   // 说完后静音多久自动收尾
+    const VOICE_MAX_RETRY = 2;       // 没听到声音时自动重试次数
+    let voiceSilenceTimer = null;
+    let voiceRetryTimer = null;
+    let voiceRetryCount = 0;
+    let voiceRetrying = false;
 
     const HANZI_RE = /^[\u4e00-\u9fff\u3400-\u4dbf]$/;
     const isHanzi = (c) => HANZI_RE.test(c);
@@ -2392,6 +2419,14 @@
         return;
       }
 
+      // 笔画读音会混进麦克风，先停掉
+      stopSpeech();
+
+      // 每次新会话重新计数重试
+      voiceRetryCount = 0;
+      clearTimeout(voiceRetryTimer);
+      voiceRetryTimer = null;
+
       // 复用同一个识别实例，避免每次点击重新申请麦克风权限
       if (!recognition) {
         try {
@@ -2401,16 +2436,61 @@
           return;
         }
         recognition.lang = 'zh-CN';
-        recognition.continuous = false;
+        // 持续识别 + 自己按静音时长收尾，避免只说半句就被浏览器截断
+        recognition.continuous = true;
         recognition.interimResults = true;
         recognition.maxAlternatives = 5; // 多取几个候选，便于同音字纠正
       }
 
-      let finalTexts = [];
+      const finalTexts = [];
       let lastHeard = '';
+
+      // 先给提示，让用户知道该开口了（部分浏览器 onstart 有明显延迟）
+      setVoiceHint('麦克风准备中，请马上开口…');
+      setTimeout(() => {
+        if (!isListening) setVoiceHint('正在聆听…请说话');
+      }, 400);
+
+      // 静音收尾：刚开始等久一点，听到内容后 2 秒没新内容就结束
+      const armSilenceTimer = (delay = VOICE_SILENCE_MS) => {
+        clearTimeout(voiceSilenceTimer);
+        voiceSilenceTimer = setTimeout(() => {
+          if (!isListening) return;
+          if (!lastHeard && !finalTexts.length && voiceRetryCount < VOICE_MAX_RETRY) {
+            // 一句都没听到，按“没听到声音”走自动重试
+            beginRetry();
+            try { recognition && recognition.stop(); } catch (e) {}
+            return;
+          }
+          voiceStoppedByUser = true;
+          try { recognition && recognition.stop(); } catch (e) {}
+        }, delay);
+      };
+
+      const beginRetry = () => {
+        voiceRetryCount++;
+        voiceRetrying = true;
+        resetVoiceBtn();
+        setVoiceHint(`没听到声音，正在重试（${voiceRetryCount}/${VOICE_MAX_RETRY}）…请说话`);
+      };
+
+      const startRetry = () => {
+        clearTimeout(voiceRetryTimer);
+        voiceRetryTimer = setTimeout(() => {
+          voiceRetryTimer = null;
+          if (isListening) return;
+          try {
+            recognition.start();
+          } catch (e) {
+            voiceRetrying = false;
+            showError('语音识别未启动，请检查麦克风权限或改用键盘听写');
+          }
+        }, 300);
+      };
 
       recognition.onstart = () => {
         isListening = true;
+        voiceRetrying = false;
         voiceStartedAt = Date.now();
         voiceStoppedByUser = false;
         voiceLastError = '';
@@ -2425,6 +2505,7 @@
         voiceBtn.classList.add('listening');
         voiceBtn.textContent = '⏹';
         setVoiceHint('正在聆听…可说「三点水的潆」「木字旁的树」这类说法');
+        armSilenceTimer(VOICE_WAIT_MS);
       };
 
       recognition.onresult = (event) => {
@@ -2440,14 +2521,27 @@
         }
         lastHeard = interim || finalTexts[finalTexts.length - 1] || lastHeard;
         if (lastHeard) setVoiceHint(`听到「${lastHeard}」`);
+        armSilenceTimer(); // 还在说就继续等，说完静音 2 秒自动收尾
       };
 
       recognition.onerror = (event) => {
         const err = event.error || '';
         voiceLastError = err;
         clearTimeout(voiceWatchdog);
-        if (err === 'not-allowed' || err === 'service-not-allowed') {
+        clearTimeout(voiceSilenceTimer);
+
+        // 没听到声音：自动重试，避免“开口晚一拍”就直接失败
+        if (err === 'no-speech' && !voiceStoppedByUser && voiceRetryCount < VOICE_MAX_RETRY) {
+          beginRetry();
+          startRetry();
+          return;
+        }
+
+        if (err === 'not-allowed') {
           showVoiceBlocked('denied', '麦克风未授权，请在浏览器设置中允许本站使用麦克风，然后重试');
+        } else if (err === 'service-not-allowed') {
+          // 多为浏览器没有可用的识别服务（如部分国产浏览器、无 Google 服务的设备）
+          showVoiceBlocked('unsupported', '这个浏览器没有可用的语音识别服务，请改用 Chrome / Safari，或点输入框用键盘麦克风听写');
         } else if (err === 'network') {
           // Chrome/Edge 的识别音频要发到境外服务，国内网络常被拦截
           showVoiceBlocked('network', '语音识别服务连接失败：Chrome/Edge 的识别依赖境外服务，国内网络可能无法使用，请改用键盘麦克风听写或换 Safari');
@@ -2464,6 +2558,12 @@
       recognition.onend = () => {
         resetVoiceBtn();
         clearTimeout(voiceWatchdog);
+        clearTimeout(voiceSilenceTimer);
+        // 正在自动重试：等下一轮 onstart，不做收尾判定
+        if (voiceRetrying) {
+          startRetry();
+          return;
+        }
         const texts = finalTexts.length ? finalTexts : (lastHeard ? [lastHeard] : []);
         if (!texts.length) {
           const elapsed = voiceStartedAt ? Date.now() - voiceStartedAt : 0;
@@ -2562,6 +2662,8 @@
       if (!soundOn) stopSpeech();
       else ensureStrokeLib();
       updateSoundBtn();
+      // 读音开关会决定演示时长是自动还是手动
+      syncDurationUI();
     });
 
     updateQuotaUI();
